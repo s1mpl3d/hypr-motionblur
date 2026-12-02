@@ -1,183 +1,448 @@
-#include <unistd.h>
+// Motion blur por fluxo óptico numa janela (padrão: Sober), feito no compositor.
+// A cada commit novo da janela: luma 1/4 e 1/16 -> block matching 1/16 -> refino 1/4 (+subpixel)
+// -> blur direcional; a textura resultante substitui a do cliente só durante o draw.
+// Hook baseado no Hypr-DarkWindow (MIT, micha4w).
 
-#include "CustomShader.h"
-#include "State.h"
+#include <any>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <sstream>
+#include <vector>
+#include <string>
 
-APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle)
-{
-    g.Init(handle);
+#define private   public
+#define protected public
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/helpers/time/Time.hpp>
+#include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
+#include <hyprland/src/render/ElementRenderer.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
+#include <hyprland/src/render/gl/GLTexture.hpp>
+#include <hyprland/src/render/pass/SurfacePassElement.hpp>
+#undef protected
+#undef private
 
-    Log::logger->log(Log::INFO, "Hypr-DarkWindow", "Loading Plugin");
+// Ajustes (mesmos do RobloxFX.fx)
+constexpr float SHUTTER = 0.5f;      // fração de 1 frame em TARGET_FPS (0.5 = shutter 180°)
+constexpr float TARGET_FPS = 60.f;
+constexpr float MAX_BLUR_PX = 64.f;
+constexpr float MIN_CONTRAST = 0.02f;
 
-    if (!Render::GL::g_pHyprOpenGL->m_shadersInitialized)
-    {
-        Log::logger->log(Log::INFO, "Hypr-DarkWindow", "Forcing shader initialization");
-        Render::GL::g_pHyprOpenGL->initShaders();
+static HANDLE g_handle;
+static std::string g_class = "org.vinegarhq.Sober";
+static bool g_enabled = true;
+
+// ---------------- GL ----------------
+
+static const char* VS = R"(#version 300 es
+out vec2 uv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+static const char* FS_HEAD = R"(
+precision highp float;
+precision highp int;
+in vec2 uv;
+out vec4 o;
+uniform vec2 px; // tamanho de 1 pixel da resolução cheia, em UV
+uniform float minContrast;
+float Luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+)";
+
+static const char* FS_COPY_2D = "uniform sampler2D src;\nvoid main() { o = vec4(texture(src, uv).rgb, 1.0); }\n";
+static const char* FS_COPY_EXT = "uniform samplerExternalOES src;\nvoid main() { o = vec4(texture(src, uv).rgb, 1.0); }\n";
+
+static const char* FS_LUMA4 = R"(
+uniform sampler2D color;
+void main() {
+    o = vec4(0.25 * (Luma(texture(color, uv + vec2(-px.x, -px.y)).rgb) + Luma(texture(color, uv + vec2(px.x, -px.y)).rgb)
+                   + Luma(texture(color, uv + vec2(-px.x,  px.y)).rgb) + Luma(texture(color, uv + vec2(px.x,  px.y)).rgb)));
+}
+)";
+
+static const char* FS_LUMA16 = R"(
+uniform sampler2D cur4;
+void main() {
+    vec2 d = px * 4.0;
+    o = vec4(0.25 * (texture(cur4, uv + vec2(-d.x, -d.y)).r + texture(cur4, uv + vec2(d.x, -d.y)).r
+                   + texture(cur4, uv + vec2(-d.x,  d.y)).r + texture(cur4, uv + vec2(d.x,  d.y)).r));
+}
+)";
+
+static const char* FS_COST = R"(
+float c[9];
+float lo, hi;
+void LoadPatch(sampler2D cur, vec2 ts) {
+    lo = 1.0; hi = 0.0;
+    for (int i = 0; i < 9; i++) {
+        c[i] = texture(cur, uv + vec2(i % 3 - 1, i / 3 - 1) * ts).r;
+        lo = min(lo, c[i]); hi = max(hi, c[i]);
+    }
+}
+float Cost(sampler2D prev, vec2 d, vec2 ts) {
+    float s = 0.0;
+    for (int i = 0; i < 9; i++)
+        s += abs(c[i] - texture(prev, uv + vec2(i % 3 - 1, i / 3 - 1) * ts + d).r);
+    return s;
+}
+)";
+
+static const char* FS_FLOW16 = R"(
+uniform sampler2D cur16, prev16;
+void main() {
+    vec2 ts = px * 16.0;
+    LoadPatch(cur16, ts);
+    if (hi - lo < minContrast) { o = vec4(0.0); return; }
+    float best = 1e9; vec2 bd = vec2(0.0);
+    for (int y = -4; y <= 4; y++)
+    for (int x = -4; x <= 4; x++) {
+        vec2 d = vec2(x, y) * ts;
+        float k = Cost(prev16, d, ts) + 0.004 * length(vec2(x, y)); // viés pra vetor zero
+        if (k < best) { best = k; bd = d; }
+    }
+    o = vec4(bd, 0.0, 0.0);
+}
+)";
+
+static const char* FS_FLOW4 = R"(
+uniform sampler2D cur4, prev4, flow16;
+void main() {
+    vec2 ts = px * 4.0;
+    LoadPatch(cur4, ts);
+    if (hi - lo < minContrast) { o = vec4(0.0); return; }
+    vec2 d0 = texture(flow16, uv).xy;
+    float best = Cost(prev4, vec2(0.0), ts); vec2 bd = vec2(0.0); // candidato estático
+    for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+        vec2 d = d0 + vec2(x, y) * ts;
+        float k = Cost(prev4, d, ts);
+        if (k < best) { best = k; bd = d; }
+    }
+    float cxm = Cost(prev4, bd - vec2(ts.x, 0.0), ts), cxp = Cost(prev4, bd + vec2(ts.x, 0.0), ts);
+    float cym = Cost(prev4, bd - vec2(0.0, ts.y), ts), cyp = Cost(prev4, bd + vec2(0.0, ts.y), ts);
+    float dx = cxm - 2.0 * best + cxp, dy = cym - 2.0 * best + cyp;
+    vec2 sub = vec2(dx > 1e-5 ? 0.5 * (cxm - cxp) / dx : 0.0, dy > 1e-5 ? 0.5 * (cym - cyp) / dy : 0.0);
+    o = vec4(bd + clamp(sub, -0.5, 0.5) * ts, 0.0, 0.0);
+}
+)";
+
+static const char* FS_BLUR = R"(
+uniform sampler2D color, flow4;
+uniform float scale, maxBlurPx;
+void main() {
+    vec2 v = texture(flow4, uv).xy * scale;
+    float L = length(v / px);
+    if (L < 1.0) { o = texture(color, uv); return; }
+    if (L > maxBlurPx) v *= maxBlurPx / L;
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 16; i++)
+        acc += texture(color, uv + v * ((float(i) + 0.5) / 16.0 - 0.5)).rgb;
+    o = vec4(acc / 16.0, 1.0);
+}
+)";
+
+static GLuint compile(const std::string& fsBody, bool external = false) {
+    std::string fs = std::string("#version 300 es\n") + (external ? "#extension GL_OES_EGL_image_external_essl3 : require\n" : "") + FS_HEAD + fsBody;
+    auto sh = [](GLenum type, const std::string& src) {
+        GLuint s = glCreateShader(type);
+        const char* p = src.c_str();
+        glShaderSource(s, 1, &p, nullptr);
+        glCompileShader(s);
+        GLint ok;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[2048];
+            glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+            Log::logger->log(Log::ERR, "motionblur", "shader: {}", log);
+        }
+        return s;
+    };
+    GLuint p = glCreateProgram();
+    GLuint v = sh(GL_VERTEX_SHADER, VS), f = sh(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        Log::logger->log(Log::ERR, "motionblur", "link: {}", log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+struct STex {
+    GLuint id = 0, fb = 0;
+    int w = 0, h = 0;
+};
+
+
+// GL compartilhado entre janelas
+static struct {
+    bool init = false, broken = false;
+    GLuint copy2D, copyExt, luma4, luma16, flow16, flow4, blur, vao;
+} G;
+
+// estado por superfície (o Sober abre janelas separadas, ex.: "Servidores")
+struct SSurf {
+    WP<CWLSurfaceResource> surface;
+    CHyprSignalListener commitListener;
+    uint64_t commits = 0, processed = ~0ull;
+    Time::steady_tp lastFrame = Time::steadyNow();
+    float fps = 60.f;
+
+    int w = 0, h = 0;
+    STex color, cur4, prev4, cur16, prev16, fl16, fl4, outT;
+    SP<Render::GL::CGLTexture> out;
+
+    ~SSurf() {
+        for (STex* t : {&color, &cur4, &prev4, &cur16, &prev16, &fl16, &fl4, &outT}) {
+            if (t->fb) glDeleteFramebuffers(1, &t->fb);
+            if (t->id && t != &outT) glDeleteTextures(1, &t->id); // outT.id pertence a `out`
+        }
+    }
+};
+static std::unordered_map<CWLSurfaceResource*, std::unique_ptr<SSurf>> g_surfs;
+
+static void makeTex(STex& t, int w, int h, GLenum fmt, GLenum filter) {
+    if (t.fb) glDeleteFramebuffers(1, &t.fb);
+    if (t.id) glDeleteTextures(1, &t.id);
+    t.w = std::max(1, w);
+    t.h = std::max(1, h);
+    glGenTextures(1, &t.id);
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    glTexStorage2D(GL_TEXTURE_2D, 1, fmt, t.w, t.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &t.fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        Log::logger->log(Log::ERR, "motionblur", "FBO incompleto (formato {:x})", fmt);
+        G.broken = true;
+    }
+}
+
+// chamar só com o estado GL salvo (mexe em binds)
+static void resize(SSurf& s, int w, int h) {
+    s.w = w;
+    s.h = h;
+    // prev* são trocados com cur* a cada frame (ping-pong), por isso mesmo formato
+    makeTex(s.color, w, h, GL_RGBA8, GL_LINEAR);
+    makeTex(s.cur4, w / 4, h / 4, GL_R16F, GL_LINEAR);
+    makeTex(s.prev4, w / 4, h / 4, GL_R16F, GL_LINEAR);
+    makeTex(s.cur16, w / 16, h / 16, GL_R16F, GL_LINEAR);
+    makeTex(s.prev16, w / 16, h / 16, GL_R16F, GL_LINEAR);
+    makeTex(s.fl16, w / 16, h / 16, GL_RG16F, GL_NEAREST);
+    makeTex(s.fl4, w / 4, h / 4, GL_RG16F, GL_LINEAR);
+
+    // saída: CGLTexture dona do id, pra o Hyprland desenhar como se fosse a do cliente
+    s.outT.id = 0; // o id antigo é apagado junto com o `out` antigo
+    makeTex(s.outT, w, h, GL_RGBA8, GL_LINEAR);
+    s.out = makeShared<Render::GL::CGLTexture>();
+    s.out->m_texID = s.outT.id;
+    s.out->m_size = {(double)w, (double)h};
+    s.out->m_type = Render::TEXTURE_RGBA;
+}
+
+static void initGL() {
+    G.init = true;
+    G.copy2D = compile(FS_COPY_2D);
+    G.copyExt = compile(FS_COPY_EXT, true);
+    G.luma4 = compile(FS_LUMA4);
+    G.luma16 = compile(FS_LUMA16);
+    G.flow16 = compile(std::string(FS_COST) + FS_FLOW16);
+    G.flow4 = compile(std::string(FS_COST) + FS_FLOW4);
+    G.blur = compile(FS_BLUR);
+    G.broken = !G.copy2D || !G.copyExt || !G.luma4 || !G.luma16 || !G.flow16 || !G.flow4 || !G.blur;
+    glGenVertexArrays(1, &G.vao);
+}
+
+static void bindTex(GLuint prog, const char* name, int unit, GLuint id, GLenum target = GL_TEXTURE_2D) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(target, id);
+    glUniform1i(glGetUniformLocation(prog, name), unit);
+}
+
+static void pass(GLuint fb, int w, int h) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glViewport(0, 0, w, h);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void use(const SSurf& s, GLuint prog) {
+    glUseProgram(prog);
+    glUniform2f(glGetUniformLocation(prog, "px"), 1.f / s.w, 1.f / s.h);
+    glUniform1f(glGetUniformLocation(prog, "minContrast"), MIN_CONTRAST);
+}
+
+static void process(SSurf& s, const SP<Render::ITexture>& src) {
+    // salva o estado GL que o Hyprland espera encontrar
+    GLint drawFb, readFb, prog, vao, active, vp[4], tex[4], texExt;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    for (int i = 0; i < 4; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &texExt);
+    const bool blend = glIsEnabled(GL_BLEND), scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glBindVertexArray(G.vao);
+
+    const int w = (int)src->m_size.x, h = (int)src->m_size.y;
+    if (w != s.w || h != s.h)
+        resize(s, w, h);
+
+    if (!G.broken) {
+        const bool ext = src->m_type == Render::TEXTURE_EXTERNAL;
+        GLuint copy = ext ? G.copyExt : G.copy2D;
+        use(s, copy);
+        bindTex(copy, "src", 0, src->m_texID, ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D);
+        // textura nova do cliente pode ainda estar com o min filter padrão (mipmap) -> amostra preto
+        src->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        src->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        pass(s.color.fb, s.w, s.h);
+        if (ext) glBindTexture(GL_TEXTURE_EXTERNAL_OES, texExt);
+
+        std::swap(s.cur4, s.prev4);
+        std::swap(s.cur16, s.prev16);
+
+        use(s, G.luma4);
+        bindTex(G.luma4, "color", 0, s.color.id);
+        pass(s.cur4.fb, s.cur4.w, s.cur4.h);
+
+        use(s, G.luma16);
+        bindTex(G.luma16, "cur4", 0, s.cur4.id);
+        pass(s.cur16.fb, s.cur16.w, s.cur16.h);
+
+        use(s, G.flow16);
+        bindTex(G.flow16, "cur16", 0, s.cur16.id);
+        bindTex(G.flow16, "prev16", 1, s.prev16.id);
+        pass(s.fl16.fb, s.fl16.w, s.fl16.h);
+
+        use(s, G.flow4);
+        bindTex(G.flow4, "cur4", 0, s.cur4.id);
+        bindTex(G.flow4, "prev4", 1, s.prev4.id);
+        bindTex(G.flow4, "flow16", 2, s.fl16.id);
+        pass(s.fl4.fb, s.fl4.w, s.fl4.h);
+
+        use(s, G.blur);
+        bindTex(G.blur, "color", 0, s.color.id);
+        bindTex(G.blur, "flow4", 1, s.fl4.id);
+        glUniform1f(glGetUniformLocation(G.blur, "scale"), SHUTTER * s.fps / TARGET_FPS);
+        glUniform1f(glGetUniformLocation(G.blur, "maxBlurPx"), MAX_BLUR_PX);
+        pass(s.outT.fb, s.w, s.h);
     }
 
-    g.AddConfigValues();
-    g.HookFunctions();
-
-    const auto shade =
-        g.HandleError([](std::string args) { g.Manager.ApplyDispatchedShader(Desktop::focusState()->window(), args); });
-    const auto shadeSpecific = g.HandleError(
-        [](std::string args)
-        {
-            size_t space = args.find(" ");
-            if (space == std::string::npos)
-                throw g.Efmt("Expected 2 Arguments: <WINDOW> <SHADER>");
-
-            auto window = Desktop::viewState()->query().selector(args.substr(0, space)).runWindow();
-            g.Manager.ApplyDispatchedShader(window, args.substr(space + 1));
-        }
-    );
-
-    HyprlandAPI::addDispatcherV2(g.Handle, "darkwindow:shade", shadeSpecific);
-    HyprlandAPI::addDispatcherV2(g.Handle, "darkwindow:shadeactive", shade);
-
-    // Keep these keywords because backwards compatibility :)
-    HyprlandAPI::addDispatcherV2(g.Handle, "shadeactivewindow", shade);
-    HyprlandAPI::addDispatcherV2(g.Handle, "shadewindow", shadeSpecific);
-    HyprlandAPI::addDispatcherV2(g.Handle, "invertactivewindow", [&](std::string args) { return shade("invert"); });
-    HyprlandAPI::addDispatcherV2(
-        g.Handle, "invertwindow", [&](std::string args) { return shadeSpecific(args + " invert"); }
-    );
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.config.preReload.listen(
-            [&]
-            {
-                g.InConfigLoad = true;
-                g.UserShaders.clear();
-            }
-        )
-    );
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.config.reloaded.listen(
-            [&]
-            {
-                g.Manager = ShadeManager();
-
-                for (auto& name : g.Config_LoadedShaders())
-                {
-                    try
-                    {
-                        Log::logger->log(Log::INFO, "Hypr-DarkWindow", "Loading predefined shader with id: {}", name);
-                        g.Manager.LoadPredefinedShader(std::string(name));
-                    }
-                    catch (const std::exception& ex)
-                    {
-                        g.NotifyError("Failed to load predefined shader " + std::string(name) + ": " + ex.what());
-                    }
-                }
-
-                for (auto& shader : g.UserShaders)
-                {
-                    try
-                    {
-                        Log::logger->log(Log::INFO, "Hypr-DarkWindow", "Loading custom shader with id: {}", shader.Id);
-
-                        std::string absPath = !shader.Path.empty()
-                                                  ? absolutePath(shader.Path, Config::mgr()->getMainConfigPath())
-                                                  : shader.Path;
-                        // Stupid workaround for now because im too lazy to worry about both lua and legacy config
-                        auto def = ShaderDefinition::Parse("dummy " + shader.Args);
-                        def.ID = shader.Id;
-                        def.From = shader.From;
-                        def.Path = absPath;
-                        def.Source = shader.Source;
-                        def.Transparency = IntroducesTransparency{ shader.IntroducesTransparency };
-                        def.FadeInSpeed = shader.FadeInSpeed;
-                        def.FadeOutSpeed = shader.FadeOutSpeed;
-                        def.AnimationInterval = shader.AnimationInterval;
-
-                        g.Manager.AddShader(std::move(def));
-                    }
-                    catch (const std::exception& ex)
-                    {
-                        g.NotifyError(std::string("Failed to load custom shader ") + "[" + shader.Id + "]: " + ex.what());
-                    }
-                }
-
-                g.Manager.SetupFailedCompilationShader();
-
-                Log::logger->log(Log::INFO, "Hypr-DarkWindow", "Compiled all shaders");
-
-                try
-                {
-                    g.Manager.RecheckRules();
-                }
-                catch (const std::exception& ex)
-                {
-                    g.NotifyError(std::string("Failed to apply window/layer rule shader: ") + ex.what());
-                }
-
-                g.InConfigLoad = false;
-            }
-        )
-    );
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.window.updateRules.listen(
-            [&](PHLWINDOW window)
-            {
-                if (g.InConfigLoad)
-                    return;
-
-                try
-                {
-                    g.Manager.ApplyRuleShader(window);
-                }
-                catch (const std::exception& ex)
-                {
-                    g.NotifyError(std::string("Failed to apply window rule shader: ") + ex.what());
-                }
-            }
-        )
-    );
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.window.destroy.listen([&](PHLWINDOWREF window) { g.Manager.ForgetElement(window.lock()); })
-    );
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.layer.updateRules.listen(
-            [&](PHLLS ls)
-            {
-                if (g.InConfigLoad)
-                    return;
-
-                try
-                {
-                    g.Manager.ApplyRuleShader(ls);
-                }
-                catch (const std::exception& ex)
-                {
-                    g.NotifyError(std::string("Failed to apply layer rule shader: ") + ex.what());
-                }
-            }
-        )
-    );
-
-    g.Listeners.push_back(Event::bus()->m_events.layer.closed.listen([&](PHLLS ls) { g.Manager.ForgetElement(ls); }));
-
-    g.Listeners.push_back(
-        Event::bus()->m_events.render.preChecks.listen([&](PHLMONITOR monitor) { g.Manager.PreRenderMonitor(monitor); })
-    );
-
-    g.Listeners.push_back(Event::bus()->m_events.input.mouse.move.listen([&] { g.Manager.MouseMove(); }));
-
-    return { "Hypr-DarkWindow", "Allows you to modify the fragment shader of specific windows", "micha4w", "5.5.0" };
+    for (int i = 0; i < 4; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+    }
+    glActiveTexture(active);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFb);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    if (blend) glEnable(GL_BLEND);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
 }
 
-APICALL EXPORT void PLUGIN_EXIT()
-{
-    g.RemoveConfigValues();
-    g = State();
+// ---------------- hook ----------------
+
+using drawSurface_t = void (*)(Render::IElementRenderer*, Render::CRenderContext&, WP<CSurfacePassElement>, const CRegion&);
+static drawSurface_t g_orig = nullptr;
+
+static void hkDrawSurface(Render::IElementRenderer* thisptr, Render::CRenderContext& ctx, WP<CSurfacePassElement> element, const CRegion& damage) {
+    auto& d = element->m_data;
+    if (!g_enabled || !d.mainSurface || d.popup || !d.pWindow || !d.texture || !d.surface || d.texture->m_type == Render::TEXTURE_INVALID ||
+        d.pWindow->metadata().appID() != g_class)
+        return g_orig(thisptr, ctx, element, damage);
+
+    if (!G.init)
+        initGL();
+    if (G.broken)
+        return g_orig(thisptr, ctx, element, damage);
+
+    // limpa superfícies destruídas (aqui o contexto GL está ativo)
+    std::erase_if(g_surfs, [](auto& kv) { return kv.second->surface.expired(); });
+
+    auto& sp = g_surfs[d.surface.get()];
+    if (!sp) {
+        sp = std::make_unique<SSurf>();
+        sp->surface = d.surface;
+        SSurf* raw = sp.get();
+        sp->commitListener = d.surface->m_events.commit.listen([raw] { raw->commits++; });
+    }
+    SSurf& s = *sp;
+
+    // só recalcula com frame novo do cliente (ou mudança de tamanho); redesenho sem commit reusa o resultado
+    if (s.processed != s.commits || (int)d.texture->m_size.x != s.w || (int)d.texture->m_size.y != s.h) {
+        auto now = Time::steadyNow();
+        float dt = std::chrono::duration<float>(now - s.lastFrame).count();
+        s.lastFrame = now;
+        if (dt > 0.f && dt < 0.25f)
+            s.fps = s.fps * 0.9f + (1.f / dt) * 0.1f;
+        process(s, d.texture);
+        s.processed = s.commits;
+        if (G.broken)
+            return g_orig(thisptr, ctx, element, damage);
+    }
+
+    s.out->m_transform = d.texture->m_transform;
+    s.out->m_imageDescription = d.texture->m_imageDescription;
+    auto orig = d.texture;
+    d.texture = s.out;
+    g_orig(thisptr, ctx, element, damage);
+    d.texture = orig;
 }
 
-APICALL EXPORT std::string PLUGIN_API_VERSION()
-{
+APICALL EXPORT std::string PLUGIN_API_VERSION() {
     return HYPRLAND_API_VERSION;
+}
+
+APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+    g_handle = handle;
+    if (const char* c = getenv("MOTIONBLUR_CLASS"))
+        g_class = c;
+
+    auto pmf = &Render::IElementRenderer::drawSurface;
+    void* addr;
+    std::memcpy(&addr, &pmf, sizeof(addr));
+    auto hook = HyprlandAPI::createFunctionHook(handle, addr, (void*)&hkDrawSurface);
+    if (!hook || !hook->hook())
+        throw std::runtime_error("[motionblur] falha ao hookar drawSurface");
+    g_orig = (drawSurface_t)hook->m_original;
+
+    HyprlandAPI::addDispatcherV2(handle, "motionblur:toggle", [](std::string) {
+        g_enabled = !g_enabled;
+        return SDispatchResult{};
+    });
+
+    return {"motionblur", "Motion blur por fluxo óptico numa janela", "ls", "0.2"};
+}
+
+APICALL EXPORT void PLUGIN_EXIT() {
+    g_surfs.clear();
 }
