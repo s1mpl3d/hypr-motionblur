@@ -511,12 +511,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[motionblur] falha ao hookar drawSurface");
     g_orig = (drawSurface_t)hook->m_original;
 
-    HyprlandAPI::addDispatcherV2(handle, "motionblur:toggle", [](std::string) {
+    // hl.plugin.motionblur.toggle() (dispatcher legado não é acessível pela config Lua)
+    HyprlandAPI::addLuaFunction(handle, "motionblur", "toggle", [](lua_State*) {
         g_enabled = !g_enabled;
-        return SDispatchResult{};
+        return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.3"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.4"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
