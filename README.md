@@ -17,7 +17,13 @@ hyprctl dispatch "(function() hl.plugin.motionblur.strength(2) end)"  # força d
 
 Pra deixar o pós-processamento sempre ligado, coloca `hl.plugin.motionblur.post(true)` na config, depois do `hl.plugin.load`.
 
-Por padrão, o plugin age na class `org.vinegarhq.Sober`. Pra trocar na hora, roda `hyprctl dispatch "(function() hl.plugin.motionblur.class('cs2') end)"`, ou define `MOTIONBLUR_CLASS` no ambiente do Hyprland. Os ajustes são constantes no topo de `src/main.cpp`.
+O plugin age nas janelas cuja class inteira bate com uma regex. O padrão é `org\.vinegarhq\.Sober`. Pra definir, coloca na config, depois do `hl.plugin.load`:
+
+```lua
+hl.plugin.motionblur.class([[org\.vinegarhq\.Sober|com\.valvesoftware\.Steam|steam_app_.*|cs2]])
+```
+
+Também dá pra mudar na hora com `hyprctl dispatch "(function() hl.plugin.motionblur.class('...') end)"`, ou pela variável `MOTIONBLUR_CLASS` no ambiente do Hyprland. Uma regex inválida é ignorada, e a anterior continua valendo. Os ajustes são constantes no topo de `src/main.cpp`.
 
 ## Limites
 

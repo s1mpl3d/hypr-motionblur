@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <unordered_map>
 #include <sstream>
 #include <vector>
@@ -40,7 +41,23 @@ constexpr float BLOOM_THRESHOLD = 0.7f; // luma a partir da qual brilha
 constexpr float BLOOM_INTENSITY = 0.3f;
 
 static HANDLE g_handle;
-static std::string g_class = "org.vinegarhq.Sober";
+static std::regex g_class{"org\\.vinegarhq\\.Sober"};
+static std::unordered_map<std::string, bool> g_classMatch; // cache: regex por draw é caro
+
+// regex inválida: mantém a anterior
+static void setClass(const char* re) {
+    try {
+        g_class = std::regex(re);
+        g_classMatch.clear();
+    } catch (const std::regex_error& e) { Log::logger->log(Log::ERR, "motionblur", "regex inválida '{}': {}", re, e.what()); }
+}
+
+static bool classMatches(const std::string& cls) {
+    auto it = g_classMatch.find(cls);
+    if (it == g_classMatch.end())
+        it = g_classMatch.emplace(cls, std::regex_match(cls, g_class)).first;
+    return it->second;
+}
 static bool g_enabled = true;
 static bool g_post = false; // cor/nitidez/bloom, opcional
 
@@ -459,7 +476,7 @@ static drawSurface_t g_orig = nullptr;
 static void hkDrawSurface(Render::IElementRenderer* thisptr, Render::CRenderContext& ctx, WP<CSurfacePassElement> element, const CRegion& damage) {
     auto& d = element->m_data;
     if (!g_enabled || !d.mainSurface || d.popup || !d.pWindow || !d.texture || !d.surface || d.texture->m_type == Render::TEXTURE_INVALID ||
-        d.pWindow->metadata().appID() != g_class)
+        !classMatches(d.pWindow->metadata().appID()))
         return g_orig(thisptr, ctx, element, damage);
 
     if (!G.init)
@@ -507,7 +524,7 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_handle = handle;
     if (const char* c = getenv("MOTIONBLUR_CLASS"))
-        g_class = c;
+        setClass(c);
 
     auto pmf = &Render::IElementRenderer::drawSurface;
     void* addr;
@@ -522,10 +539,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         g_enabled = !g_enabled;
         return 0;
     });
-    // hl.plugin.motionblur.class("cs2"): troca a janela alvo (class exata)
+    // hl.plugin.motionblur.class("org\\.vinegarhq\\.Sober|cs2"): regex que precisa bater com a class inteira
     HyprlandAPI::addLuaFunction(handle, "motionblur", "class", [](lua_State* L) {
         if (const char* c = lua_tostring(L, 1))
-            g_class = c;
+            setClass(c);
         return 0;
     });
     HyprlandAPI::addLuaFunction(handle, "motionblur", "strength", [](lua_State* L) {
@@ -539,7 +556,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.7"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.8"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
