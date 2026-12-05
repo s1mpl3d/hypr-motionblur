@@ -522,13 +522,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         g_enabled = !g_enabled;
         return 0;
     });
+    // hl.plugin.motionblur.class("cs2"): troca a janela alvo (class exata)
+    HyprlandAPI::addLuaFunction(handle, "motionblur", "class", [](lua_State* L) {
+        if (const char* c = lua_tostring(L, 1))
+            g_class = c;
+        return 0;
+    });
     // hl.plugin.motionblur.post(true|false), sem argumento alterna
     HyprlandAPI::addLuaFunction(handle, "motionblur", "post", [](lua_State* L) {
         g_post = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_post;
         return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.5"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.6"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

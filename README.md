@@ -16,7 +16,7 @@ hyprctl dispatch 'hl.plugin.motionblur.post'     # liga/desliga cor, nitidez e b
 
 Pra deixar o pós-processamento sempre ligado, coloca `hl.plugin.motionblur.post(true)` na config, depois do `hl.plugin.load`.
 
-Por padrão, o plugin age na class `org.vinegarhq.Sober`. Pra usar outra janela, define `MOTIONBLUR_CLASS` no ambiente do Hyprland. Os ajustes são constantes no topo de `src/main.cpp`.
+Por padrão, o plugin age na class `org.vinegarhq.Sober`. Pra trocar na hora, roda `hyprctl dispatch "(function() hl.plugin.motionblur.class('cs2') end)"`, ou define `MOTIONBLUR_CLASS` no ambiente do Hyprland. Os ajustes são constantes no topo de `src/main.cpp`.
 
 ## Limites
 
