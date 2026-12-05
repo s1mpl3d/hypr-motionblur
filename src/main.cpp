@@ -60,6 +60,7 @@ static bool classMatches(const std::string& cls) {
 }
 static bool g_enabled = true;
 static bool g_post = false; // cor/nitidez/bloom, opcional
+static bool g_hud = true;   // rejeita amostras paradas no blur
 
 // ---------------- GL ----------------
 
@@ -202,17 +203,25 @@ void main() {
 
 static const char* FS_BLUR = R"(
 uniform sampler2D color, flow4, bloom;
-uniform float scale, maxBlurPx, bloomI;
+uniform float scale, maxBlurPx, bloomI, hud;
 void main() {
     vec3 glow = bloomI > 0.0 ? texture(bloom, uv).rgb * bloomI : vec3(0.0); // bloom pode estar sem dado
-    vec2 v = texture(flow4, uv).xy * scale;
+    vec2 f0 = texture(flow4, uv).xy;
+    vec2 v = f0 * scale;
     float L = length(v / px);
     if (L < 1.0) { o = vec4(texture(color, uv).rgb + glow, 1.0); return; }
     if (L > maxBlurPx) v *= maxBlurPx / L;
+    // hud: descarta amostras que se movem menos da metade do pixel atual (HUD parado não vaza pro fundo)
+    float minF = hud > 0.5 ? 0.5 * length(f0) : -1.0;
     vec3 acc = vec3(0.0);
-    for (int i = 0; i < 16; i++)
-        acc += texture(color, uv + v * ((float(i) + 0.5) / 16.0 - 0.5)).rgb;
-    o = vec4(acc / 16.0 + glow, 1.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 16; i++) {
+        vec2 t = uv + v * ((float(i) + 0.5) / 16.0 - 0.5);
+        float w = step(minF, length(texture(flow4, t).xy));
+        acc += texture(color, t).rgb * w;
+        wsum += w;
+    }
+    o = vec4((wsum > 0.0 ? acc / wsum : texture(color, uv).rgb) + glow, 1.0);
 }
 )";
 
@@ -451,6 +460,7 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
         glUniform1f(glGetUniformLocation(G.blur, "bloomI"), g_post ? BLOOM_INTENSITY : 0.f);
         glUniform1f(glGetUniformLocation(G.blur, "scale"), g_shutter * s.fps / TARGET_FPS);
         glUniform1f(glGetUniformLocation(G.blur, "maxBlurPx"), MAX_BLUR_PX);
+        glUniform1f(glGetUniformLocation(G.blur, "hud"), g_hud ? 1.f : 0.f);
         pass(s.outT.fb, s.w, s.h);
     }
 
@@ -550,13 +560,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             g_shutter = (float)lua_tonumber(L, 1);
         return 0;
     });
+    // hl.plugin.motionblur.hud(true|false), sem argumento alterna
+    HyprlandAPI::addLuaFunction(handle, "motionblur", "hud", [](lua_State* L) {
+        g_hud = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_hud;
+        return 0;
+    });
     // hl.plugin.motionblur.post(true|false), sem argumento alterna
     HyprlandAPI::addLuaFunction(handle, "motionblur", "post", [](lua_State* L) {
         g_post = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_post;
         return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.8"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.9"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

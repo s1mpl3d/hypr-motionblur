@@ -13,6 +13,7 @@ hyprctl plugin load ~/.local/lib/hyprland/hypr-motionblur.so
 hyprctl dispatch 'hl.plugin.motionblur.toggle'   # liga/desliga
 hyprctl dispatch 'hl.plugin.motionblur.post'     # liga/desliga cor, nitidez e bloom (desligado por padrão)
 hyprctl dispatch "(function() hl.plugin.motionblur.strength(2) end)"  # força do blur (padrão 1)
+hyprctl dispatch 'hl.plugin.motionblur.hud'      # liga/desliga a proteção do HUD (ligada por padrão)
 ```
 
 Pra deixar o pós-processamento sempre ligado, coloca `hl.plugin.motionblur.post(true)` na config, depois do `hl.plugin.load`.
@@ -28,6 +29,6 @@ Também dá pra mudar na hora com `hyprctl dispatch "(function() hl.plugin.motio
 ## Limites
 
 - Ele só vê a imagem final, sem depth, então não dá pra fazer SSR, AO nem DOF.
-- O fluxo óptico pode borrar UI com padrões repetidos.
+- O fluxo óptico pode borrar UI com padrões repetidos. A proteção do HUD descarta, no blur, as amostras paradas, pra o HUD parado não vazar pro fundo em movimento. Mas HUD em cima de fundo liso ainda pode borrar.
 
 Baseado no [Hypr-DarkWindow](https://github.com/micha4w/Hypr-DarkWindow) (MIT).
