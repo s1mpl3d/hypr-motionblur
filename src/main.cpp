@@ -29,9 +29,9 @@ extern "C" {
 #undef private
 
 // Ajustes (mesmos do RobloxFX.fx)
-constexpr float SHUTTER = 0.5f;      // fração de 1 frame em TARGET_FPS (0.5 = shutter 180°)
+static float g_shutter = 1.f;        // força: fração de 1 frame em TARGET_FPS (0.5 = shutter 180°); hl.plugin.motionblur.strength(x)
 constexpr float TARGET_FPS = 60.f;
-constexpr float MAX_BLUR_PX = 64.f;
+constexpr float MAX_BLUR_PX = 128.f;
 constexpr float MIN_CONTRAST = 0.02f;
 constexpr float SHARPNESS = 0.5f;       // CAS, 0..1
 constexpr float VIBRANCE = 0.2f;        // -1..1
@@ -432,7 +432,7 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
         bindTex(G.blur, "flow4", 1, s.fl4.id);
         bindTex(G.blur, "bloom", 2, s.bl4a.id);
         glUniform1f(glGetUniformLocation(G.blur, "bloomI"), g_post ? BLOOM_INTENSITY : 0.f);
-        glUniform1f(glGetUniformLocation(G.blur, "scale"), SHUTTER * s.fps / TARGET_FPS);
+        glUniform1f(glGetUniformLocation(G.blur, "scale"), g_shutter * s.fps / TARGET_FPS);
         glUniform1f(glGetUniformLocation(G.blur, "maxBlurPx"), MAX_BLUR_PX);
         pass(s.outT.fb, s.w, s.h);
     }
@@ -528,13 +528,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             g_class = c;
         return 0;
     });
+    HyprlandAPI::addLuaFunction(handle, "motionblur", "strength", [](lua_State* L) {
+        if (lua_isnumber(L, 1))
+            g_shutter = (float)lua_tonumber(L, 1);
+        return 0;
+    });
     // hl.plugin.motionblur.post(true|false), sem argumento alterna
     HyprlandAPI::addLuaFunction(handle, "motionblur", "post", [](lua_State* L) {
         g_post = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_post;
         return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.6"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.7"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
