@@ -11,6 +11,9 @@
 #include <sstream>
 #include <vector>
 #include <string>
+extern "C" {
+#include <lua.h>
+}
 
 #define private   public
 #define protected public
@@ -39,6 +42,7 @@ constexpr float BLOOM_INTENSITY = 0.3f;
 static HANDLE g_handle;
 static std::string g_class = "org.vinegarhq.Sober";
 static bool g_enabled = true;
+static bool g_post = false; // cor/nitidez/bloom, opcional
 
 // ---------------- GL ----------------
 
@@ -183,7 +187,7 @@ static const char* FS_BLUR = R"(
 uniform sampler2D color, flow4, bloom;
 uniform float scale, maxBlurPx, bloomI;
 void main() {
-    vec3 glow = texture(bloom, uv).rgb * bloomI;
+    vec3 glow = bloomI > 0.0 ? texture(bloom, uv).rgb * bloomI : vec3(0.0); // bloom pode estar sem dado
     vec2 v = texture(flow4, uv).xy * scale;
     float L = length(v / px);
     if (L < 1.0) { o = vec4(texture(color, uv).rgb + glow, 1.0); return; }
@@ -375,28 +379,30 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
         // textura nova do cliente pode ainda estar com o min filter padrão (mipmap) -> amostra preto
         src->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         src->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        pass(s.raw.fb, s.w, s.h);
+        pass(g_post ? s.raw.fb : s.color.fb, s.w, s.h);
         if (ext) glBindTexture(GL_TEXTURE_EXTERNAL_OES, texExt);
 
-        use(s, G.grade);
-        bindTex(G.grade, "src", 0, s.raw.id);
-        glUniform1f(glGetUniformLocation(G.grade, "sharp"), SHARPNESS);
-        glUniform1f(glGetUniformLocation(G.grade, "vib"), VIBRANCE);
-        glUniform1f(glGetUniformLocation(G.grade, "con"), CONTRAST);
-        pass(s.color.fb, s.w, s.h);
+        if (g_post) {
+            use(s, G.grade);
+            bindTex(G.grade, "src", 0, s.raw.id);
+            glUniform1f(glGetUniformLocation(G.grade, "sharp"), SHARPNESS);
+            glUniform1f(glGetUniformLocation(G.grade, "vib"), VIBRANCE);
+            glUniform1f(glGetUniformLocation(G.grade, "con"), CONTRAST);
+            pass(s.color.fb, s.w, s.h);
 
-        use(s, G.bright);
-        bindTex(G.bright, "color", 0, s.color.id);
-        glUniform1f(glGetUniformLocation(G.bright, "thr"), BLOOM_THRESHOLD);
-        pass(s.bl4a.fb, s.bl4a.w, s.bl4a.h);
-        use(s, G.gauss);
-        for (int i = 0; i < 2; i++) { // 2x H+V, passo de 1.5 texel de 1/4 -> raio ~50 px
-            bindTex(G.gauss, "src", 0, s.bl4a.id);
-            glUniform2f(glGetUniformLocation(G.gauss, "dir"), 1.5f / s.bl4a.w, 0.f);
-            pass(s.bl4b.fb, s.bl4b.w, s.bl4b.h);
-            bindTex(G.gauss, "src", 0, s.bl4b.id);
-            glUniform2f(glGetUniformLocation(G.gauss, "dir"), 0.f, 1.5f / s.bl4a.h);
+            use(s, G.bright);
+            bindTex(G.bright, "color", 0, s.color.id);
+            glUniform1f(glGetUniformLocation(G.bright, "thr"), BLOOM_THRESHOLD);
             pass(s.bl4a.fb, s.bl4a.w, s.bl4a.h);
+            use(s, G.gauss);
+            for (int i = 0; i < 2; i++) { // 2x H+V, passo de 1.5 texel de 1/4 -> raio ~50 px
+                bindTex(G.gauss, "src", 0, s.bl4a.id);
+                glUniform2f(glGetUniformLocation(G.gauss, "dir"), 1.5f / s.bl4a.w, 0.f);
+                pass(s.bl4b.fb, s.bl4b.w, s.bl4b.h);
+                bindTex(G.gauss, "src", 0, s.bl4b.id);
+                glUniform2f(glGetUniformLocation(G.gauss, "dir"), 0.f, 1.5f / s.bl4a.h);
+                pass(s.bl4a.fb, s.bl4a.w, s.bl4a.h);
+            }
         }
 
         std::swap(s.cur4, s.prev4);
@@ -425,7 +431,7 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
         bindTex(G.blur, "color", 0, s.color.id);
         bindTex(G.blur, "flow4", 1, s.fl4.id);
         bindTex(G.blur, "bloom", 2, s.bl4a.id);
-        glUniform1f(glGetUniformLocation(G.blur, "bloomI"), BLOOM_INTENSITY);
+        glUniform1f(glGetUniformLocation(G.blur, "bloomI"), g_post ? BLOOM_INTENSITY : 0.f);
         glUniform1f(glGetUniformLocation(G.blur, "scale"), SHUTTER * s.fps / TARGET_FPS);
         glUniform1f(glGetUniformLocation(G.blur, "maxBlurPx"), MAX_BLUR_PX);
         pass(s.outT.fb, s.w, s.h);
@@ -516,8 +522,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         g_enabled = !g_enabled;
         return 0;
     });
+    // hl.plugin.motionblur.post(true|false), sem argumento alterna
+    HyprlandAPI::addLuaFunction(handle, "motionblur", "post", [](lua_State* L) {
+        g_post = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_post;
+        return 0;
+    });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.4"};
+    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.5"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

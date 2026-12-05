@@ -11,7 +11,10 @@ make
 cp out/hypr-motionblur.so ~/.local/lib/hyprland/
 hyprctl plugin load ~/.local/lib/hyprland/hypr-motionblur.so
 hyprctl dispatch 'hl.plugin.motionblur.toggle'   # liga/desliga
+hyprctl dispatch 'hl.plugin.motionblur.post'     # liga/desliga cor, nitidez e bloom (desligado por padrão)
 ```
+
+Pra deixar o pós-processamento sempre ligado, coloca `hl.plugin.motionblur.post(true)` na config, depois do `hl.plugin.load`.
 
 Por padrão, o plugin age na class `org.vinegarhq.Sober`. Pra usar outra janela, define `MOTIONBLUR_CLASS` no ambiente do Hyprland. Os ajustes são constantes no topo de `src/main.cpp`.
 
