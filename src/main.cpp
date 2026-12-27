@@ -1,7 +1,7 @@
-// Motion blur por fluxo óptico numa janela (padrão: Sober), feito no compositor.
-// A cada commit novo da janela: luma 1/4 e 1/16 -> block matching 1/16 -> refino 1/4 (+subpixel)
-// -> blur direcional; a textura resultante substitui a do cliente só durante o draw.
-// Hook baseado no Hypr-DarkWindow (MIT, micha4w).
+// Optical flow motion blur on a window (default: Sober), done in the compositor.
+// On each new window commit: 1/4 and 1/16 luma -> 1/16 block matching -> 1/4 refinement (+subpixel)
+// -> directional blur; the resulting texture replaces the client's only during the draw.
+// Hook based on Hypr-DarkWindow (MIT, micha4w).
 
 #include <any>
 #include <cstring>
@@ -29,27 +29,27 @@ extern "C" {
 #undef protected
 #undef private
 
-// Ajustes (mesmos do RobloxFX.fx)
-static float g_shutter = 1.f;        // força: fração de 1 frame em TARGET_FPS (0.5 = shutter 180°); hl.plugin.motionblur.strength(x)
+// Settings (same as RobloxFX.fx)
+static float g_shutter = 1.f;        // strength: fraction of 1 frame at TARGET_FPS (0.5 = 180° shutter); hl.plugin.motionblur.strength(x)
 constexpr float TARGET_FPS = 60.f;
 constexpr float MAX_BLUR_PX = 128.f;
 constexpr float MIN_CONTRAST = 0.02f;
 constexpr float SHARPNESS = 0.5f;       // CAS, 0..1
 constexpr float VIBRANCE = 0.2f;        // -1..1
-constexpr float CONTRAST = 0.15f;       // curva S, 0..1
-constexpr float BLOOM_THRESHOLD = 0.7f; // luma a partir da qual brilha
+constexpr float CONTRAST = 0.15f;       // S curve, 0..1
+constexpr float BLOOM_THRESHOLD = 0.7f; // luma above which it glows
 constexpr float BLOOM_INTENSITY = 0.3f;
 
 static HANDLE g_handle;
 static std::regex g_class{"org\\.vinegarhq\\.Sober"};
-static std::unordered_map<std::string, bool> g_classMatch; // cache: regex por draw é caro
+static std::unordered_map<std::string, bool> g_classMatch; // cache: a regex per draw is expensive
 
-// regex inválida: mantém a anterior
+// invalid regex: keep the previous one
 static void setClass(const char* re) {
     try {
         g_class = std::regex(re);
         g_classMatch.clear();
-    } catch (const std::regex_error& e) { Log::logger->log(Log::ERR, "motionblur", "regex inválida '{}': {}", re, e.what()); }
+    } catch (const std::regex_error& e) { Log::logger->log(Log::ERR, "motionblur", "invalid regex '{}': {}", re, e.what()); }
 }
 
 static bool classMatches(const std::string& cls) {
@@ -59,8 +59,8 @@ static bool classMatches(const std::string& cls) {
     return it->second;
 }
 static bool g_enabled = true;
-static bool g_post = false; // cor/nitidez/bloom, opcional
-static bool g_hud = true;   // rejeita amostras paradas no blur
+static bool g_post = false; // color/sharpening/bloom, optional
+static bool g_hud = true;   // reject static samples in the blur
 
 // ---------------- GL ----------------
 
@@ -78,7 +78,7 @@ precision highp float;
 precision highp int;
 in vec2 uv;
 out vec4 o;
-uniform vec2 px; // tamanho de 1 pixel da resolução cheia, em UV
+uniform vec2 px; // size of 1 full resolution pixel, in UV
 uniform float minContrast;
 float Luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 )";
@@ -86,7 +86,7 @@ float Luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 static const char* FS_COPY_2D = "uniform sampler2D src;\nvoid main() { o = vec4(texture(src, uv).rgb, 1.0); }\n";
 static const char* FS_COPY_EXT = "uniform samplerExternalOES src;\nvoid main() { o = vec4(texture(src, uv).rgb, 1.0); }\n";
 
-// CAS + vibrance + contraste (mesmo do RobloxFX.fx)
+// CAS + vibrance + contraste (same as RobloxFX.fx)
 static const char* FS_GRADE = R"(
 uniform sampler2D src;
 uniform float sharp, vib, con;
@@ -103,7 +103,7 @@ void main() {
 }
 )";
 
-// bloom: média 4x4 com threshold suave -> gaussiana separável em 1/4
+// bloom: 4x4 average with soft threshold -> separable gaussian at 1/4
 static const char* FS_BRIGHT = R"(
 uniform sampler2D color;
 uniform float thr;
@@ -117,7 +117,7 @@ void main() {
 
 static const char* FS_GAUSS = R"(
 uniform sampler2D src;
-uniform vec2 dir; // passo em UV
+uniform vec2 dir; // step in UV
 void main() {
     float wt[5] = float[](0.2270270, 0.1945946, 0.1216216, 0.0540541, 0.0162162);
     vec3 acc = texture(src, uv).rgb * wt[0];
@@ -172,7 +172,7 @@ void main() {
     for (int y = -4; y <= 4; y++)
     for (int x = -4; x <= 4; x++) {
         vec2 d = vec2(x, y) * ts;
-        float k = Cost(prev16, d, ts) + 0.004 * length(vec2(x, y)); // viés pra vetor zero
+        float k = Cost(prev16, d, ts) + 0.004 * length(vec2(x, y)); // bias toward the zero vector
         if (k < best) { best = k; bd = d; }
     }
     o = vec4(bd, 0.0, 0.0);
@@ -186,7 +186,7 @@ void main() {
     LoadPatch(cur4, ts);
     if (hi - lo < minContrast) { o = vec4(0.0); return; }
     vec2 d0 = texture(flow16, uv).xy;
-    float best = Cost(prev4, vec2(0.0), ts); vec2 bd = vec2(0.0); // candidato estático
+    float best = Cost(prev4, vec2(0.0), ts); vec2 bd = vec2(0.0); // static candidate
     for (int y = -2; y <= 2; y++)
     for (int x = -2; x <= 2; x++) {
         vec2 d = d0 + vec2(x, y) * ts;
@@ -205,13 +205,13 @@ static const char* FS_BLUR = R"(
 uniform sampler2D color, flow4, bloom;
 uniform float scale, maxBlurPx, bloomI, hud;
 void main() {
-    vec3 glow = bloomI > 0.0 ? texture(bloom, uv).rgb * bloomI : vec3(0.0); // bloom pode estar sem dado
+    vec3 glow = bloomI > 0.0 ? texture(bloom, uv).rgb * bloomI : vec3(0.0); // bloom may hold no data
     vec2 f0 = texture(flow4, uv).xy;
     vec2 v = f0 * scale;
     float L = length(v / px);
     if (L < 1.0) { o = vec4(texture(color, uv).rgb + glow, 1.0); return; }
     if (L > maxBlurPx) v *= maxBlurPx / L;
-    // hud: descarta amostras que se movem menos da metade do pixel atual (HUD parado não vaza pro fundo)
+    // hud: drop samples moving less than half as much as the current pixel (static HUD doesn't bleed into the background)
     float minF = hud > 0.5 ? 0.5 * length(f0) : -1.0;
     vec3 acc = vec3(0.0);
     float wsum = 0.0;
@@ -266,13 +266,13 @@ struct STex {
 };
 
 
-// GL compartilhado entre janelas
+// GL objects shared between windows
 static struct {
     bool init = false, broken = false;
     GLuint copy2D, copyExt, grade, bright, gauss, luma4, luma16, flow16, flow4, blur, vao;
 } G;
 
-// estado por superfície (o Sober abre janelas separadas, ex.: "Servidores")
+// per-surface state (Sober opens separate windows, e.g. the server list)
 struct SSurf {
     WP<CWLSurfaceResource> surface;
     CHyprSignalListener commitListener;
@@ -287,7 +287,7 @@ struct SSurf {
     ~SSurf() {
         for (STex* t : {&raw, &color, &cur4, &prev4, &cur16, &prev16, &fl16, &fl4, &bl4a, &bl4b, &outT}) {
             if (t->fb) glDeleteFramebuffers(1, &t->fb);
-            if (t->id && t != &outT) glDeleteTextures(1, &t->id); // outT.id pertence a `out`
+            if (t->id && t != &outT) glDeleteTextures(1, &t->id); // outT.id belongs to `out`
         }
     }
 };
@@ -309,16 +309,16 @@ static void makeTex(STex& t, int w, int h, GLenum fmt, GLenum filter) {
     glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        Log::logger->log(Log::ERR, "motionblur", "FBO incompleto (formato {:x})", fmt);
+        Log::logger->log(Log::ERR, "motionblur", "incomplete FBO (format {:x})", fmt);
         G.broken = true;
     }
 }
 
-// chamar só com o estado GL salvo (mexe em binds)
+// only call with the GL state saved (changes bindings)
 static void resize(SSurf& s, int w, int h) {
     s.w = w;
     s.h = h;
-    // prev* são trocados com cur* a cada frame (ping-pong), por isso mesmo formato
+    // prev* are swapped with cur* every frame (ping-pong), hence the same format
     makeTex(s.raw, w, h, GL_RGBA8, GL_LINEAR);
     makeTex(s.color, w, h, GL_RGBA8, GL_LINEAR);
     makeTex(s.bl4a, w / 4, h / 4, GL_RGBA16F, GL_LINEAR);
@@ -330,8 +330,8 @@ static void resize(SSurf& s, int w, int h) {
     makeTex(s.fl16, w / 16, h / 16, GL_RG16F, GL_NEAREST);
     makeTex(s.fl4, w / 4, h / 4, GL_RG16F, GL_LINEAR);
 
-    // saída: CGLTexture dona do id, pra o Hyprland desenhar como se fosse a do cliente
-    s.outT.id = 0; // o id antigo é apagado junto com o `out` antigo
+    // output: CGLTexture owning the id, so Hyprland draws it as if it were the client's
+    s.outT.id = 0; // the old id is deleted along with the old `out`
     makeTex(s.outT, w, h, GL_RGBA8, GL_LINEAR);
     s.out = makeShared<Render::GL::CGLTexture>();
     s.out->m_texID = s.outT.id;
@@ -374,7 +374,7 @@ static void use(const SSurf& s, GLuint prog) {
 }
 
 static void process(SSurf& s, const SP<Render::ITexture>& src) {
-    // salva o estado GL que o Hyprland espera encontrar
+    // save the GL state Hyprland expects to find
     GLint drawFb, readFb, prog, vao, active, vp[4], tex[4], texExt;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
@@ -402,7 +402,7 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
         GLuint copy = ext ? G.copyExt : G.copy2D;
         use(s, copy);
         bindTex(copy, "src", 0, src->m_texID, ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D);
-        // textura nova do cliente pode ainda estar com o min filter padrão (mipmap) -> amostra preto
+        // a new client texture may still have the default min filter (mipmap) -> samples black
         src->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         src->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         pass(g_post ? s.raw.fb : s.color.fb, s.w, s.h);
@@ -421,7 +421,7 @@ static void process(SSurf& s, const SP<Render::ITexture>& src) {
             glUniform1f(glGetUniformLocation(G.bright, "thr"), BLOOM_THRESHOLD);
             pass(s.bl4a.fb, s.bl4a.w, s.bl4a.h);
             use(s, G.gauss);
-            for (int i = 0; i < 2; i++) { // 2x H+V, passo de 1.5 texel de 1/4 -> raio ~50 px
+            for (int i = 0; i < 2; i++) { // 2x H+V, step of 1.5 texels at 1/4 -> ~50 px radius
                 bindTex(G.gauss, "src", 0, s.bl4a.id);
                 glUniform2f(glGetUniformLocation(G.gauss, "dir"), 1.5f / s.bl4a.w, 0.f);
                 pass(s.bl4b.fb, s.bl4b.w, s.bl4b.h);
@@ -494,7 +494,7 @@ static void hkDrawSurface(Render::IElementRenderer* thisptr, Render::CRenderCont
     if (G.broken)
         return g_orig(thisptr, ctx, element, damage);
 
-    // limpa superfícies destruídas (aqui o contexto GL está ativo)
+    // clean up destroyed surfaces (the GL context is current here)
     std::erase_if(g_surfs, [](auto& kv) { return kv.second->surface.expired(); });
 
     auto& sp = g_surfs[d.surface.get()];
@@ -506,7 +506,7 @@ static void hkDrawSurface(Render::IElementRenderer* thisptr, Render::CRenderCont
     }
     SSurf& s = *sp;
 
-    // só recalcula com frame novo do cliente (ou mudança de tamanho); redesenho sem commit reusa o resultado
+    // only recompute on a new client frame (or size change); a redraw without a commit reuses the result
     if (s.processed != s.commits || (int)d.texture->m_size.x != s.w || (int)d.texture->m_size.y != s.h) {
         auto now = Time::steadyNow();
         float dt = std::chrono::duration<float>(now - s.lastFrame).count();
@@ -541,15 +541,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     std::memcpy(&addr, &pmf, sizeof(addr));
     auto hook = HyprlandAPI::createFunctionHook(handle, addr, (void*)&hkDrawSurface);
     if (!hook || !hook->hook())
-        throw std::runtime_error("[motionblur] falha ao hookar drawSurface");
+        throw std::runtime_error("[motionblur] failed to hook drawSurface");
     g_orig = (drawSurface_t)hook->m_original;
 
-    // hl.plugin.motionblur.toggle() (dispatcher legado não é acessível pela config Lua)
+    // hl.plugin.motionblur.toggle() (the legacy dispatcher isn't reachable from a Lua config)
     HyprlandAPI::addLuaFunction(handle, "motionblur", "toggle", [](lua_State*) {
         g_enabled = !g_enabled;
         return 0;
     });
-    // hl.plugin.motionblur.class("org\\.vinegarhq\\.Sober|cs2"): regex que precisa bater com a class inteira
+    // hl.plugin.motionblur.class("org\\.vinegarhq\\.Sober|cs2"): regex that must match the whole class
     HyprlandAPI::addLuaFunction(handle, "motionblur", "class", [](lua_State* L) {
         if (const char* c = lua_tostring(L, 1))
             setClass(c);
@@ -560,18 +560,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             g_shutter = (float)lua_tonumber(L, 1);
         return 0;
     });
-    // hl.plugin.motionblur.hud(true|false), sem argumento alterna
+    // hl.plugin.motionblur.hud(true|false), toggles with no argument
     HyprlandAPI::addLuaFunction(handle, "motionblur", "hud", [](lua_State* L) {
         g_hud = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_hud;
         return 0;
     });
-    // hl.plugin.motionblur.post(true|false), sem argumento alterna
+    // hl.plugin.motionblur.post(true|false), toggles with no argument
     HyprlandAPI::addLuaFunction(handle, "motionblur", "post", [](lua_State* L) {
         g_post = lua_gettop(L) >= 1 ? lua_toboolean(L, 1) : !g_post;
         return 0;
     });
 
-    return {"motionblur", "Motion blur por fluxo óptico + cor, nitidez e bloom numa janela", "ls", "0.9"};
+    return {"motionblur", "Optical flow motion blur + color, sharpening and bloom on a window", "ls", "0.9"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
