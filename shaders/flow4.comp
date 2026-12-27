@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D dst;
+
+float c[9];
+vec2 uv, ts;
+
+float Cost(vec2 d) {
+    float s = 0.0;
+    for (int i = 0; i < 9; i++)
+        s += abs(c[i] - Tap(prev4, uv + vec2(i % 3 - 1, i / 3 - 1) * ts + d).r);
+    return s;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(dst);
+    if (any(greaterThanEqual(p, size))) return;
+    uv = (vec2(p) + 0.5) / vec2(size);
+    ts = 1.0 / vec2(textureSize(cur4, 0));
+    float lo = 1.0, hi = 0.0;
+    for (int i = 0; i < 9; i++) {
+        c[i] = Tap(cur4, uv + vec2(i % 3 - 1, i / 3 - 1) * ts).r;
+        lo = min(lo, c[i]); hi = max(hi, c[i]);
+    }
+    if (hi - lo < pc.minContrast) { imageStore(dst, p, vec4(0.0)); return; }
+    vec2 d0 = Tap(flow16, uv).xy;
+    float best = Cost(vec2(0.0));
+    vec2 bd = vec2(0.0);
+    for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+        vec2 d = d0 + vec2(x, y) * ts;
+        float k = Cost(d);
+        if (k < best) { best = k; bd = d; }
+    }
+    // an exact static match stays static: the subpixel fit would invent motion on HUD edges
+    if (bd == vec2(0.0) && best < 0.02) { imageStore(dst, p, vec4(0.0)); return; }
+    float cxm = Cost(bd - vec2(ts.x, 0.0)), cxp = Cost(bd + vec2(ts.x, 0.0));
+    float cym = Cost(bd - vec2(0.0, ts.y)), cyp = Cost(bd + vec2(0.0, ts.y));
+    float dx = cxm - 2.0 * best + cxp, dy = cym - 2.0 * best + cyp;
+    vec2 sub = vec2(dx > 1e-5 ? 0.5 * (cxm - cxp) / dx : 0.0, dy > 1e-5 ? 0.5 * (cym - cyp) / dy : 0.0);
+    imageStore(dst, p, vec4(bd + clamp(sub, -0.5, 0.5) * ts, 0.0, 0.0));
+}

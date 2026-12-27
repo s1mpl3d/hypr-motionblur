@@ -1,0 +1,12 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D dst;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(dst);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size), px = 1.0 / vec2(textureSize(colorTex, 0));
+    float l = 0.25 * (Luma(Tap(colorTex, uv - px).rgb) + Luma(Tap(colorTex, uv + vec2(px.x, -px.y)).rgb)
+                    + Luma(Tap(colorTex, uv + vec2(-px.x, px.y)).rgb) + Luma(Tap(colorTex, uv + px).rgb));
+    imageStore(dst, p, vec4(l));
+}

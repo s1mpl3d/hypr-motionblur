@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D dst;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(dst);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size), ts = 1.0 / vec2(textureSize(cur16, 0));
+    float c[9], lo = 1.0, hi = 0.0;
+    for (int i = 0; i < 9; i++) {
+        c[i] = Tap(cur16, uv + vec2(i % 3 - 1, i / 3 - 1) * ts).r;
+        lo = min(lo, c[i]); hi = max(hi, c[i]);
+    }
+    vec2 bd = vec2(0.0);
+    if (hi - lo >= pc.minContrast) {
+        float best = 1e9;
+        for (int y = -4; y <= 4; y++)
+        for (int x = -4; x <= 4; x++) {
+            vec2 d = vec2(x, y) * ts;
+            float k = 0.004 * length(vec2(x, y));
+            for (int i = 0; i < 9; i++)
+                k += abs(c[i] - Tap(prev16, uv + vec2(i % 3 - 1, i / 3 - 1) * ts + d).r);
+            if (k < best) { best = k; bd = d; }
+        }
+    }
+    imageStore(dst, p, vec4(bd, 0.0, 0.0));
+}

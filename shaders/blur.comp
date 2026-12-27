@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D dst;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(dst);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size), px = 1.0 / vec2(size);
+    vec4 src = texelFetch(colorTex, p, 0);
+    vec3 col = src.rgb;
+    vec2 f0 = Tap(flow4, uv).xy;
+    vec2 v = f0 * pc.scale;
+    float len = length(v / px);
+    if (len >= 1.0) {
+        if (len > pc.maxBlurPx) v *= pc.maxBlurPx / len;
+        float minF = pc.hud > 0.5 ? 0.5 * length(f0) : -1.0;
+        vec3 acc = vec3(0.0);
+        float wsum = 0.0;
+        for (int i = 0; i < 16; i++) {
+            vec2 t = uv + v * ((float(i) + 0.5) / 16.0 - 0.5);
+            float w = step(minF, length(Tap(flow4, t).xy));
+            acc += Tap(colorTex, t).rgb * w;
+            wsum += w;
+        }
+        if (wsum > 0.0) col = acc / wsum;
+    }
+    // the result is copied byte for byte into the swapchain, which may be BGRA
+    imageStore(dst, p, vec4(pc.swapRB != 0 ? col.bgr : col, src.a));
+}
