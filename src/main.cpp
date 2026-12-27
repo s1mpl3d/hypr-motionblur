@@ -12,6 +12,7 @@
 #include <sstream>
 #include <vector>
 #include <string>
+#include <type_traits>
 extern "C" {
 #include <lua.h>
 }
@@ -40,6 +41,15 @@ constexpr float CONTRAST = 0.15f;       // S curve, 0..1
 constexpr float BLOOM_THRESHOLD = 0.7f; // luma above which it glows
 constexpr float BLOOM_INTENSITY = 0.3f;
 
+// Log::logger is an object in 0.57 releases and a function in hyprland-git
+template <typename T>
+static auto& hlLogger(T&& logger) {
+    if constexpr (std::is_function_v<std::remove_reference_t<T>>)
+        return *logger();
+    else
+        return *logger;
+}
+
 static HANDLE g_handle;
 static std::regex g_class{"org\\.vinegarhq\\.Sober"};
 static std::unordered_map<std::string, bool> g_classMatch; // cache: a regex per draw is expensive
@@ -49,7 +59,7 @@ static void setClass(const char* re) {
     try {
         g_class = std::regex(re);
         g_classMatch.clear();
-    } catch (const std::regex_error& e) { Log::logger->log(Log::ERR, "motionblur", "invalid regex '{}': {}", re, e.what()); }
+    } catch (const std::regex_error& e) { hlLogger(Log::logger).log(Log::ERR, "motionblur", "invalid regex '{}': {}", re, e.what()); }
 }
 
 static bool classMatches(const std::string& cls) {
@@ -237,7 +247,7 @@ static GLuint compile(const std::string& fsBody, bool external = false) {
         if (!ok) {
             char log[2048];
             glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-            Log::logger->log(Log::ERR, "motionblur", "shader: {}", log);
+            hlLogger(Log::logger).log(Log::ERR, "motionblur", "shader: {}", log);
         }
         return s;
     };
@@ -253,7 +263,7 @@ static GLuint compile(const std::string& fsBody, bool external = false) {
     if (!ok) {
         char log[2048];
         glGetProgramInfoLog(p, sizeof(log), nullptr, log);
-        Log::logger->log(Log::ERR, "motionblur", "link: {}", log);
+        hlLogger(Log::logger).log(Log::ERR, "motionblur", "link: {}", log);
         glDeleteProgram(p);
         return 0;
     }
@@ -309,7 +319,7 @@ static void makeTex(STex& t, int w, int h, GLenum fmt, GLenum filter) {
     glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        Log::logger->log(Log::ERR, "motionblur", "incomplete FBO (format {:x})", fmt);
+        hlLogger(Log::logger).log(Log::ERR, "motionblur", "incomplete FBO (format {:x})", fmt);
         G.broken = true;
     }
 }
