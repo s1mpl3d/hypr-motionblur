@@ -1,6 +1,6 @@
 # NOT TESTED YET
 
-Optical flow motion blur (plus optional sharpening, color and bloom) as a gamescope ReShade effect, for people not on Hyprland. It only processes the final image, outside the game process. The Hyprland plugin lives on the `main` branch.
+Optical flow motion blur as a gamescope ReShade effect, for people not on Hyprland. It only processes the final image, outside the game process. The Hyprland plugin lives on the `main` branch.
 
 ## Usage
 
